@@ -3,26 +3,35 @@ import os
 import sys
 import re
 import json
+import time
 import textwrap
 from typing import List, Dict, Any
 
 import requests
 from dotenv import load_dotenv
 import langextract as lx
+from langextract.core.exceptions import InferenceRuntimeError
 
-# Gemini SDK
-import google.generativeai as genai
+# OpenAI SDK dùng với OpenRouter endpoint
+from openai import OpenAI
+
 # Fallback markdown -> plain text
 import markdown2
 from bs4 import BeautifulSoup
 
-# ================= Cấu hình chung =================
 
-REWRITE_MODEL_ID = "gemini-2.5-flash"
+# =============== Cấu hình chung ===============
+# Model qua OpenRouter
+OR_MODEL_REWRITE  = "google/gemini-2.5-flash"
+OR_MODEL_SUMMARY  = "google/gemini-2.5-flash"
+# Model cho LangExtract (provider OpenAI-compatible; tên phải khớp pattern '^gpt-4')
+LX_MODEL_EXTRACT  = "gpt-4o-mini"
+
 REWRITE_CHARS_PER_CHUNK = 10000
 GEN_TEMPERATURE = 0.2
+MAX_INPUT_CHARS_FOR_EXTRACT = 15000  # cắt bớt input cho LangExtract để giảm số call nội bộ
 
-# Bảng giải thích cho function
+# Giải thích nhãn function (để Việt hoá trực tiếp)
 FUNCTION_EXPLAIN = {
     "NP": "NP (Noun Phrase – Cụm danh từ)",
     "VP": "VP (Verb Phrase – Cụm động từ)",
@@ -39,8 +48,7 @@ FUNCTION_EXPLAIN = {
     "Phrasal Verb": "Phrasal Verb (Cụm động từ)",
     "other": "Other (Khác)"
 }
-
-# Bảng giải thích cho head theo function
+# Gợi ý hiển thị head theo function
 HEAD_HINT_BY_FUNCTION = {
     "PP": "giới từ mở đầu cụm",
     "NP": "danh từ trung tâm",
@@ -58,34 +66,39 @@ HEAD_HINT_BY_FUNCTION = {
     "other": "từ trung tâm"
 }
 
-# ================ Helpers môi trường & I/O ================
 
+# =============== Helpers: env & client & IO ===============
 def load_env_or_fail():
     load_dotenv()
-    gemini_key = os.getenv("LANGEXTRACT_API_KEY")
     firecrawl_key = os.getenv("FIRECRAWL_API_KEY")
-    if not gemini_key:
-        raise RuntimeError("Thiếu LANGEXTRACT_API_KEY trong .env")
+    or_api_key = os.getenv("OPENAI_API_KEY")
+    or_base_url = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
     if not firecrawl_key:
         raise RuntimeError("Thiếu FIRECRAWL_API_KEY trong .env")
-    return gemini_key, firecrawl_key
+    if not or_api_key:
+        raise RuntimeError("Thiếu OPENAI_API_KEY (OpenRouter token) trong .env")
+    return firecrawl_key, or_api_key, or_base_url
+
 
 def get_url_from_cli() -> str:
     if len(sys.argv) >= 2:
         return sys.argv[1].strip()
     return input("Nhập URL cần trích nội dung: ").strip()
 
+
+def make_openrouter_client(or_api_key: str, or_base_url: str) -> OpenAI:
+    return OpenAI(api_key=or_api_key, base_url=or_base_url)
+
+
 def fetch_markdown_via_firecrawl(url: str, firecrawl_key: str, timeout: int = 60) -> str:
+    """Gọi Firecrawl v2 /scrape để lấy markdown phần nội dung chính."""
     resp = requests.post(
         "https://api.firecrawl.dev/v2/scrape",
         headers={
             "Authorization": f"Bearer {firecrawl_key}",
             "Content-Type": "application/json",
         },
-        json={
-            "url": url,
-            "formats": ["markdown"],
-        },
+        json={"url": url, "formats": ["markdown"]},
         timeout=timeout,
     )
     resp.raise_for_status()
@@ -100,32 +113,33 @@ def fetch_markdown_via_firecrawl(url: str, firecrawl_key: str, timeout: int = 60
         raise RuntimeError(f"Không nhận được markdown từ Firecrawl. Keys: {list(data.keys())}")
     return markdown_text
 
-# ================ Làm sạch nội dung ================
 
+# =============== Làm sạch nội dung (fallback) ===============
 def markdown_to_plain_text(md: str) -> str:
+    """Fallback: markdown -> HTML -> plain text (giữ xuống dòng, bỏ heading/link)."""
     html = markdown2.markdown(md)
     soup = BeautifulSoup(html, "html.parser")
     text = soup.get_text("\n")
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
-def _resp_to_text(resp) -> str:
-    if hasattr(resp, "text") and isinstance(resp.text, str) and resp.text.strip():
-        return resp.text.strip()
-    out = []
-    for cand in getattr(resp, "candidates", []) or []:
-        content = getattr(cand, "content", None)
-        if not content:
-            continue
-        for part in getattr(content, "parts", []) or []:
-            t = getattr(part, "text", None)
-            if isinstance(t, str) and t.strip():
-                out.append(t.strip())
-    return "\n".join(out).strip()
 
-def rewrite_with_gemini(markdown_text: str, gemini_key: str) -> str:
-    genai.configure(api_key=gemini_key)
+# =============== OpenRouter chat helper ===============
+def or_chat_complete(client: OpenAI, model: str, system: str, user: str, temperature: float = 0.2) -> str:
+    """Gọi OpenRouter qua OpenAI SDK (chat.completions) và trả text an toàn."""
+    resp = client.chat.completions.create(
+        model=model,
+        temperature=temperature,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    )
+    return (resp.choices[0].message.content or "").strip()
 
+
+# =============== Rewrite bằng OpenRouter (Gemini 2.5 Flash) ===============
+def rewrite_with_openrouter(markdown_text: str, client: OpenAI) -> str:
     sys_inst = textwrap.dedent("""
       You are a precise content cleaner.
       Task: Rewrite the input ARTICLE into clean PLAIN TEXT paragraphs (no markdown, no links, no headings).
@@ -139,9 +153,7 @@ def rewrite_with_gemini(markdown_text: str, gemini_key: str) -> str:
       - Remove inline links and citations; keep their visible text if meaningful.
       - Remove image captions if non-essential. Skip code blocks unless explanatory prose.
       - Avoid repeating titles/subtitles; integrate only if essential to meaning.
-    """)
-
-    model = genai.GenerativeModel(model_name=REWRITE_MODEL_ID, system_instruction=sys_inst)
+    """).strip()
 
     chunks = [
         markdown_text[i:i + REWRITE_CHARS_PER_CHUNK]
@@ -152,48 +164,52 @@ def rewrite_with_gemini(markdown_text: str, gemini_key: str) -> str:
     for idx, chunk in enumerate(chunks, 1):
         prompt = f"Rewrite this piece (part {idx}/{len(chunks)}) as clean plain text:\n---\n{chunk}"
         try:
-            resp = model.generate_content(
-                prompt,
-                generation_config={"temperature": GEN_TEMPERATURE, "response_mime_type": "text/plain"},
-            )
-            cleaned = _resp_to_text(resp)
+            cleaned = or_chat_complete(client, OR_MODEL_REWRITE, sys_inst, prompt, temperature=GEN_TEMPERATURE)
         except Exception:
             cleaned = ""
-
         if not cleaned:
-            print(f"[rewrite] chunk {idx} rỗng/blocked → dùng fallback markdown_to_plain_text")
+            print(f"[rewrite] chunk {idx} rỗng/lỗi → dùng fallback markdown_to_plain_text")
             cleaned = markdown_to_plain_text(chunk)
-
         cleaned_parts.append(cleaned)
 
     merged = "\n\n".join(p for p in cleaned_parts if p)
     merged = "\n\n".join(blk.strip() for blk in merged.split("\n\n") if blk.strip())
     return merged.strip()
 
-# ================ Prompt & Few-shot cho chunking ================
 
+# =============== Prompt & Few-shot cho chunking ===============
 def build_chunking_prompt() -> str:
     return textwrap.dedent("""
-      You are an English reading tutor. Split the input into NON-OVERLAPPING phrase chunks
-      (e.g., discourse marker/interjection, clause, noun phrase, verb phrase, prepositional phrase,
-      participial phrase, idiom/collocation, phrasal verb). Use the EXACT substrings from the source
-      (do not paraphrase or normalize case), and preserve the original order.
+      You are an English reading tutor. Split the input into NON-OVERLAPPING, **SHORT** phrase chunks.
+      Keep EXACT substrings from the source (no paraphrasing, preserve order & casing).
+
+      Target chunk length:
+        - Typical chunk: 2–7 words.
+        - Clauses: ≤ 12 words (split long clauses into smaller phrase units).
+        - If a span exceeds the limit, split it at natural boundaries (comma, semicolon,
+          coordinating conjunctions: and/but/or, prepositional starts, infinitives, participials).
+        - Do NOT merge multiple phrases into one long chunk.
+
+      Allowed chunk types (use the most specific you can):
+        {discourse, clause, NP, VP, PP, participial, idiom, phrasal_verb, other}
 
       For each chunk, output:
         - extraction_class: "chunk"
-        - extraction_text: the exact substring from the source text
+        - extraction_text: exact substring from the source
         - attributes:
-            function: one of {discourse, clause, NP, VP, PP, participial, idiom, phrasal_verb, other}
-            head: the head word(s) or main token(s)
-            keywords: up to 3 salient tokens for vocabulary (base form if helpful)
-            gloss_vi: concise Vietnamese gloss (<= 20 words), plain text (no quotes)
+            function: one of the above
+            head: head word(s) of the phrase (e.g., NP→noun head, VP→main verb, PP→preposition)
+            keywords: up to 3 useful vocabulary lemmas
+            gloss_vi: concise Vietnamese gloss (≤ 12 words), no quotes
 
       Rules:
-        - Do not overlap chunks.
-        - Do not drop punctuation; if a standalone discourse marker (e.g., "Excellent!"), keep it as a chunk.
-        - Prefer phrase-level boundaries that match natural reading units for chunking/phrase reading.
-        - Never invent text not present in the source. Return spans that map exactly to the source.
+        - No overlapping chunks.
+        - Keep punctuation with the nearest preceding phrase if it’s a standalone discourse marker; otherwise exclude trailing punctuation (. , ; : ! ?).
+        - Prefer phrase-level, not sentence-level: NP/VP/PP/participial/idiom over full long clauses.
+        - Never invent text not in source.
     """).strip()
+
+
 
 def fewshot_examples() -> list:
     return [
@@ -241,23 +257,15 @@ def fewshot_examples() -> list:
         )
     ]
 
-# ================ Hậu xử lý: Việt hoá function & head ================
 
+# =============== Việt hoá function & head ===============
 def _decorate_function_label(raw_func: str) -> str:
-    """
-    Chuyển 'PP' -> 'PP (Prepositional Phrase – Cụm giới từ)', v.v.
-    Nếu không map được, giữ nguyên.
-    """
     if not raw_func:
         return raw_func
-    # thử key chuẩn trước, nếu không có thì trả nguyên
     return FUNCTION_EXPLAIN.get(raw_func, FUNCTION_EXPLAIN.get(raw_func.strip(), raw_func))
 
+
 def _decorate_head_label(raw_head: str, raw_func: str) -> str:
-    """
-    Thêm giải thích tiếng Việt cho head theo function:
-    ví dụ: head='with', function='PP' -> 'with (giới từ mở đầu cụm)'
-    """
     if not raw_head:
         return raw_head
     hint = HEAD_HINT_BY_FUNCTION.get(raw_func, HEAD_HINT_BY_FUNCTION.get(raw_func.strip(), None))
@@ -265,31 +273,23 @@ def _decorate_head_label(raw_head: str, raw_func: str) -> str:
         return f"{raw_head} ({hint})"
     return raw_head
 
+
 def _decorate_extractions_in_obj(obj: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Duyệt qua cấu trúc JSON (đã dump từ LangExtract) và
-    trang điểm lại attributes.function & attributes.head.
-    """
     def decorate_one_extraction(ex: Dict[str, Any]) -> None:
         attrs = ex.get("attributes") or {}
         raw_func = attrs.get("function")
         raw_head = attrs.get("head")
-
-        # Chuẩn hoá function
         attrs["function"] = _decorate_function_label(raw_func) if raw_func else raw_func
-        # Chuẩn hoá head theo function gốc (chưa trang điểm)
         base_func_key = raw_func if raw_func else ""
         attrs["head"] = _decorate_head_label(raw_head, base_func_key) if raw_head else raw_head
-
         ex["attributes"] = attrs
 
-    # Trường hợp phổ biến: obj có key 'extractions'
     if "extractions" in obj and isinstance(obj["extractions"], list):
         for ex in obj["extractions"]:
             if isinstance(ex, dict):
                 decorate_one_extraction(ex)
 
-    # Nếu tài liệu lồng sâu (documents/items...), ta duyệt đệ quy
+    # duyệt đệ quy nếu lồng sâu
     for k, v in obj.items():
         if isinstance(v, dict):
             _decorate_extractions_in_obj(v)
@@ -297,39 +297,210 @@ def _decorate_extractions_in_obj(obj: Dict[str, Any]) -> Dict[str, Any]:
             for item in v:
                 if isinstance(item, dict):
                     _decorate_extractions_in_obj(item)
-
     return obj
 
-# ================ Quy trình chính ================
 
+# =============== Tóm tắt tiếng Việt (F1) qua OpenRouter ===============
+def summarize_vi_with_openrouter(text: str, client: OpenAI, target_ratio: float = 0.5) -> str:
+    orig_len = len(text)
+    target_chars = max(800, int(orig_len * target_ratio))
+    min_chars = int(target_chars * 0.9)
+    max_chars = int(target_chars * 1.1)
+
+    sys_inst = textwrap.dedent(f"""
+      You are a careful summarizer in Vietnamese.
+      Task: Summarize the article into Vietnamese with {target_ratio:.0%} of the original length (±10%).
+      Constraints:
+      - Output purely in Vietnamese, clear paragraphs.
+      - Length target: between {min_chars} and {max_chars} characters.
+      - Preserve key ideas; do not invent new facts.
+      - No headings, no bullets; just clean paragraphs.
+    """).strip()
+
+    try:
+        summary = or_chat_complete(
+            client,
+            model=OR_MODEL_SUMMARY,
+            system=sys_inst,
+            user=f"Summarize this into Vietnamese clean paragraphs only:\n---\n{text}",
+            temperature=0.2,
+        )
+    except Exception:
+        summary = ""
+    return (summary or "").strip()
+
+
+# =============== HTML helpers (summary + inline voice) ===============
+def _inject_before_body_end(html_str: str, inject_html: str) -> str:
+    lower = html_str.lower()
+    idx = lower.rfind("</body>")
+    if idx == -1:
+        return html_str + inject_html
+    return html_str[:idx] + inject_html + html_str[idx:]
+
+
+def _render_vi_summary_section(vi_summary: str) -> str:
+    import html as _html
+    paragraphs = "\n".join(
+        f"<p>{_html.escape(p.strip())}</p>"
+        for p in vi_summary.split("\n\n") if p.strip()
+    )
+    return f"""
+    <section id="vi-summary" style="margin:2rem 0;padding:1rem;border:1px solid #e5e7eb;border-radius:12px;">
+      <h2 style="margin:0 0 .5rem 0;font-size:1.25rem;">Tóm tắt tiếng Việt (~50%)</h2>
+      {paragraphs}
+    </section>
+    """
+
+
+def _inject_inline_chunk_voice_controls(html_str: str) -> str:
+    """Chèn JS/CSS: gắn nút 🔊 vào từng span 'chunk' ngay trong highlight (đã sanitize text)."""
+    snippet = r"""
+<style>
+  .lx-inline-voice-btn{
+    position:absolute; right:-18px; top:-10px;
+    font-size:12px; line-height:1; padding:2px 6px;
+    border:1px solid #d1d5db; border-radius:8px; background:#f9fafb;
+    cursor:pointer; opacity:0; transition:opacity .12s ease;
+  }
+  .lx-chunk-voice-wrap{ position:relative; }
+  .lx-chunk-voice-wrap:hover .lx-inline-voice-btn{ opacity:1; }
+</style>
+<script>
+(function(){
+  function speak(text){
+    if(!window.speechSynthesis){ alert("Trình duyệt không hỗ trợ Speech Synthesis."); return; }
+    window.speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(text);
+    u.lang="en-US"; u.rate=1.0; u.pitch=1.0;
+    window.speechSynthesis.speak(u);
+  }
+
+  function isLikelyChunk(el){
+    const cls=(el.className||"").toString().toLowerCase();
+    if(/chunk|entity|highlight/.test(cls)) return true;
+    const cs=getComputedStyle(el);
+    const bg=cs.backgroundColor||"";
+    const hasBg = bg && bg!=="rgba(0, 0, 0, 0)" && bg!=="transparent";
+    const br = parseFloat((cs.borderRadius||"0").replace("px","")) || 0;
+    return hasBg && br>=3;
+  }
+
+  function sanitizeText(t){
+    if(!t) return t;
+    t = t.replace(/\s+/g, ' ').trim();
+    // bỏ dấu câu đầu/cuối (.,;:!? và dấu phẩy)
+    t = t.replace(/^[\s,.;:!?]+|[\s,.;:!?]+$/g, '');
+    return t;
+  }
+
+  function attach(el){
+    if(el.dataset.voiceAttached==="1") return;
+    const raw=(el.innerText||"");
+    const text=sanitizeText(raw);
+    if(!text || text.length<2 || text.length>400) return;
+
+    const wrap=document.createElement("span");
+    wrap.className="lx-chunk-voice-wrap";
+    el.parentNode.insertBefore(wrap, el);
+    wrap.appendChild(el);
+
+    const btn=document.createElement("button");
+    btn.className="lx-inline-voice-btn";
+    btn.title="Nghe chunk này";
+    btn.textContent="🔊";
+    btn.addEventListener("click", function(ev){
+      ev.stopPropagation(); ev.preventDefault();
+      speak(text);
+    });
+    wrap.appendChild(btn);
+
+    el.dataset.voiceAttached="1";
+  }
+
+  function scanAndAttach(){
+    const candidates = document.querySelectorAll("span, mark, .entity, .highlight, .chunk");
+    candidates.forEach(function(el){
+      try{ if(isLikelyChunk(el)) attach(el); }catch(e){}
+    });
+  }
+
+  if(document.readyState==="loading"){
+    document.addEventListener("DOMContentLoaded", scanAndAttach);
+  }else{
+    scanAndAttach();
+  }
+
+  document.body.addEventListener("click", function(e){
+    const t=e.target; if(!t) return;
+    const txt=(t.textContent||"").toLowerCase();
+    if(/next|previous|play/.test(txt)){ setTimeout(scanAndAttach, 60); }
+  }, true);
+})();
+</script>
+"""
+    return _inject_before_body_end(html_str, snippet)
+
+
+# =============== Extract an toàn (retry/backoff) ===============
+def safe_extract_with_retry(text: str, prompt: str, examples: list, model_id: str,
+                            retries: int = 1, backoff_sec: int = 10):
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            return lx.extract(
+                text_or_documents=text,
+                prompt_description=prompt,
+                examples=examples,
+                model_id=model_id,
+            )
+        except InferenceRuntimeError as e:
+            last_err = e
+            msg = str(e)
+            print(f"[extract] lỗi: {msg}")
+            if attempt < retries:
+                print(f"[extract] thử lại sau {backoff_sec}s…")
+                time.sleep(backoff_sec)
+                continue
+            else:
+                raise last_err
+
+
+# =============== Quy trình chính ===============
 def main():
-    gemini_key, firecrawl_key = load_env_or_fail()
+    firecrawl_key, or_api_key, or_base_url = load_env_or_fail()
     url = get_url_from_cli()
     assert url.startswith("http"), "URL phải bắt đầu bằng http(s)://"
+
+    # OpenRouter client
+    or_client = make_openrouter_client(or_api_key, or_base_url)
 
     print("[1/5] Gọi Firecrawl để lấy markdown…")
     markdown_text = fetch_markdown_via_firecrawl(url, firecrawl_key)
 
-    print("[2/5] Dùng Gemini 2.5 Flash rewrite → plain TEXT…")
-    cleaned_text = rewrite_with_gemini(markdown_text, gemini_key)
+    print("[2/5] Dùng OpenRouter(Gemini 2.5 Flash) rewrite → plain TEXT…")
+    cleaned_text = rewrite_with_openrouter(markdown_text, or_client)
 
-    print("[3/5] Chunking bằng LangExtract…")
+    print("[3/5] Chunking bằng LangExtract qua OpenRouter…")
     prompt = build_chunking_prompt()
     examples = fewshot_examples()
 
-    result = lx.extract(
-        text_or_documents=cleaned_text,
-        prompt_description=prompt,
+    text_for_extract = cleaned_text[:MAX_INPUT_CHARS_FOR_EXTRACT]
+    result = safe_extract_with_retry(
+        text=text_for_extract,
+        prompt=prompt,
         examples=examples,
-        model_id="gemini-2.5-flash",
+        model_id=LX_MODEL_EXTRACT,   # gpt-4o-mini (qua OpenRouter OpenAI-compat)
+        retries=1,
+        backoff_sec=10,
     )
 
-    # Lưu raw trước khi trang điểm
+    # Lưu bản raw trước
     raw_jsonl = "extraction_results.jsonl"
-    lx.io.save_annotated_documents([result], output_name="extraction_results.jsonl", output_dir=".")
+    lx.io.save_annotated_documents([result], output_name=raw_jsonl, output_dir=".")
 
-    # Đọc lại JSONL, trang điểm function/head, ghi sang file mới
-    print("[4/5] Việt hoá function/head…")
+    # Việt hoá function/head
+    print("[4/5] Việt hoá function/head + tóm tắt & xuất HTML…")
     decorated_jsonl = "extraction_results_decorated.jsonl"
     with open(raw_jsonl, "r", encoding="utf-8") as fin, open(decorated_jsonl, "w", encoding="utf-8") as fout:
         for line in fin:
@@ -340,14 +511,25 @@ def main():
             obj = _decorate_extractions_in_obj(obj)
             fout.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
-    print("[5/5] Xuất HTML…")
+    # Tóm tắt tiếng Việt (~50%)
+    vi_summary = summarize_vi_with_openrouter(cleaned_text, or_client, target_ratio=0.5)
+
+    # Render HTML từ JSONL đã decor
     html_obj = lx.visualize(decorated_jsonl)
     html_str = getattr(html_obj, "data", str(html_obj))
+
+    # Chèn "Tóm tắt tiếng Việt"
+    if vi_summary:
+        html_str = _inject_before_body_end(html_str, _render_vi_summary_section(vi_summary))
+
+    # Chèn nút 🔊 inline ngay trên từng highlight
+    html_str = _inject_inline_chunk_voice_controls(html_str)
+
     with open("visualization.html", "w", encoding="utf-8") as f:
         f.write(html_str)
 
     print(f"\nĐã lấy & làm sạch nội dung từ: {url}")
-    print("✅ Xong! Mở file visualization.html để xem, các chunk đã có giải thích sẵn cho function/head.")
+    print("✅ Xong! Mở file visualization.html để xem (tóm tắt tiếng Việt + nút 🔊 ngay trên chunk).")
 
 
 if __name__ == "__main__":
