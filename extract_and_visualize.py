@@ -68,22 +68,57 @@ HEAD_HINT_BY_FUNCTION = {
 
 
 # =============== Helpers: env & client & IO ===============
-def load_env_or_fail():
+def load_env_relaxed():
+    """
+    Nới lỏng: TEXT mode không cần FIRECRAWL_API_KEY. Vẫn cần OpenRouter token.
+    """
     load_dotenv()
     firecrawl_key = os.getenv("FIRECRAWL_API_KEY")
     or_api_key = os.getenv("OPENAI_API_KEY")
     or_base_url = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
-    if not firecrawl_key:
-        raise RuntimeError("Thiếu FIRECRAWL_API_KEY trong .env")
     if not or_api_key:
         raise RuntimeError("Thiếu OPENAI_API_KEY (OpenRouter token) trong .env")
     return firecrawl_key, or_api_key, or_base_url
 
 
-def get_url_from_cli() -> str:
+def get_cli_mode_or_none():
+    """
+    Nếu có đối số dòng lệnh:
+      --text "..."  => ('text', string)
+      http(s)://..  => ('url', string)
+      khác           => ('text', join argv)
+    Không có => None
+    """
     if len(sys.argv) >= 2:
-        return sys.argv[1].strip()
-    return input("Nhập URL cần trích nội dung: ").strip()
+        if sys.argv[1] == "--text":
+            joined = " ".join(sys.argv[2:]).strip()
+            return ("text", joined)
+        arg1 = " ".join(sys.argv[1:]).strip()
+        if arg1.startswith("http://") or arg1.startswith("https://"):
+            return ("url", arg1)
+        return ("text", arg1)
+    return None
+
+
+def ask_input_interactive() -> tuple[str, str]:
+    """Hỏi người dùng chọn URL hay TEXT (dán nhiều dòng bằng Ctrl+D để kết thúc)."""
+    print("\nChọn nguồn đầu vào:")
+    print("  1) URL (tự động crawl nội dung)")
+    print("  2) TEXT (dán trực tiếp đoạn tiếng Anh để học)")
+    choice = input("Nhập 1 hoặc 2: ").strip()
+    if choice == "2":
+        print("\nDán/Víết TEXT (Ctrl+D để kết thúc nhập nhiều dòng):")
+        print("---------------------------------------------------")
+        try:
+            text = sys.stdin.read().strip()
+        except Exception:
+            text = input().strip()
+        if not text:
+            text = input("(Hoặc nhập 1 dòng TEXT): ").strip()
+        return ("text", text)
+    else:
+        url = input("Nhập URL: ").strip()
+        return ("url", url)
 
 
 def make_openrouter_client(or_api_key: str, or_base_url: str) -> OpenAI:
@@ -177,16 +212,16 @@ def rewrite_with_openrouter(markdown_text: str, client: OpenAI) -> str:
     return merged.strip()
 
 
-# =============== Prompt & Few-shot cho chunking ===============
+# =============== Prompt & Few-shot cho chunking (short-chunk) ===============
 def build_chunking_prompt() -> str:
     return textwrap.dedent("""
-      You are an English reading tutor. Split the input into NON-OVERLAPPING, **SHORT** phrase chunks.
+      You are an English reading tutor. Split the input into NON-OVERLAPPING, SHORT phrase chunks.
       Keep EXACT substrings from the source (no paraphrasing, preserve order & casing).
 
       Target chunk length:
         - Typical chunk: 2–7 words.
         - Clauses: ≤ 12 words (split long clauses into smaller phrase units).
-        - If a span exceeds the limit, split it at natural boundaries (comma, semicolon,
+        - If a span exceeds the limit, split at natural boundaries (comma, semicolon,
           coordinating conjunctions: and/but/or, prepositional starts, infinitives, participials).
         - Do NOT merge multiple phrases into one long chunk.
 
@@ -195,20 +230,19 @@ def build_chunking_prompt() -> str:
 
       For each chunk, output:
         - extraction_class: "chunk"
-        - extraction_text: exact substring from the source
+        - extraction_text: exact substring from the source (exclude trailing punctuation unless discourse)
         - attributes:
             function: one of the above
-            head: head word(s) of the phrase (e.g., NP→noun head, VP→main verb, PP→preposition)
+            head: head word(s) of the phrase (NP→noun head; VP→main verb; PP→preposition)
             keywords: up to 3 useful vocabulary lemmas
             gloss_vi: concise Vietnamese gloss (≤ 12 words), no quotes
 
       Rules:
         - No overlapping chunks.
         - Keep punctuation with the nearest preceding phrase if it’s a standalone discourse marker; otherwise exclude trailing punctuation (. , ; : ! ?).
-        - Prefer phrase-level, not sentence-level: NP/VP/PP/participial/idiom over full long clauses.
+        - Prefer phrase-level units (NP/VP/PP/participial/idiom) over full long clauses.
         - Never invent text not in source.
     """).strip()
-
 
 
 def fewshot_examples() -> list:
@@ -354,7 +388,7 @@ def _render_vi_summary_section(vi_summary: str) -> str:
 
 
 def _inject_inline_chunk_voice_controls(html_str: str) -> str:
-    """Chèn JS/CSS: gắn nút 🔊 vào từng span 'chunk' ngay trong highlight (đã sanitize text)."""
+    """Chèn JS/CSS: gắn nút 🔊 vào từng span 'chunk' ngay trong highlight (sanitize text)."""
     snippet = r"""
 <style>
   .lx-inline-voice-btn{
@@ -468,20 +502,35 @@ def safe_extract_with_retry(text: str, prompt: str, examples: list, model_id: st
 
 # =============== Quy trình chính ===============
 def main():
-    firecrawl_key, or_api_key, or_base_url = load_env_or_fail()
-    url = get_url_from_cli()
-    assert url.startswith("http"), "URL phải bắt đầu bằng http(s)://"
+    firecrawl_key, or_api_key, or_base_url = load_env_relaxed()
+
+    # Ưu tiên CLI; nếu không có thì hỏi tương tác
+    cli = get_cli_mode_or_none()
+    if cli is None:
+        mode, value = ask_input_interactive()
+    else:
+        mode, value = cli
 
     # OpenRouter client
     or_client = make_openrouter_client(or_api_key, or_base_url)
 
-    print("[1/5] Gọi Firecrawl để lấy markdown…")
-    markdown_text = fetch_markdown_via_firecrawl(url, firecrawl_key)
+    if mode == "url":
+        url = value
+        assert url.startswith("http"), "URL phải bắt đầu bằng http(s)://"
+        if not firecrawl_key:
+            raise RuntimeError("Bạn chọn URL nhưng thiếu FIRECRAWL_API_KEY trong .env")
+        print("[1/5] Gọi Firecrawl để lấy markdown…")
+        markdown_text = fetch_markdown_via_firecrawl(url, firecrawl_key)
+        source_label = f"URL: {url}"
+    else:
+        print("[1/5] Nhận TEXT từ người dùng…")
+        markdown_text = value  # có thể là plain text hoặc markdown
+        source_label = "TEXT (user input)"
 
     print("[2/5] Dùng OpenRouter(Gemini 2.5 Flash) rewrite → plain TEXT…")
     cleaned_text = rewrite_with_openrouter(markdown_text, or_client)
 
-    print("[3/5] Chunking bằng LangExtract qua OpenRouter…")
+    print("[3/5] Chunking bằng LangExtract qua OpenRouter (short chunks)…")
     prompt = build_chunking_prompt()
     examples = fewshot_examples()
 
@@ -499,7 +548,7 @@ def main():
     raw_jsonl = "extraction_results.jsonl"
     lx.io.save_annotated_documents([result], output_name=raw_jsonl, output_dir=".")
 
-    # Việt hoá function/head
+    # Việt hoá function/head + tóm tắt & xuất HTML
     print("[4/5] Việt hoá function/head + tóm tắt & xuất HTML…")
     decorated_jsonl = "extraction_results_decorated.jsonl"
     with open(raw_jsonl, "r", encoding="utf-8") as fin, open(decorated_jsonl, "w", encoding="utf-8") as fout:
@@ -511,24 +560,20 @@ def main():
             obj = _decorate_extractions_in_obj(obj)
             fout.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
-    # Tóm tắt tiếng Việt (~50%)
     vi_summary = summarize_vi_with_openrouter(cleaned_text, or_client, target_ratio=0.5)
 
-    # Render HTML từ JSONL đã decor
     html_obj = lx.visualize(decorated_jsonl)
     html_str = getattr(html_obj, "data", str(html_obj))
 
-    # Chèn "Tóm tắt tiếng Việt"
     if vi_summary:
         html_str = _inject_before_body_end(html_str, _render_vi_summary_section(vi_summary))
 
-    # Chèn nút 🔊 inline ngay trên từng highlight
     html_str = _inject_inline_chunk_voice_controls(html_str)
 
     with open("visualization.html", "w", encoding="utf-8") as f:
         f.write(html_str)
 
-    print(f"\nĐã lấy & làm sạch nội dung từ: {url}")
+    print(f"\nNguồn đầu vào: {source_label}")
     print("✅ Xong! Mở file visualization.html để xem (tóm tắt tiếng Việt + nút 🔊 ngay trên chunk).")
 
 
